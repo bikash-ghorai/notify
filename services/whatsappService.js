@@ -3,6 +3,7 @@ const {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     downloadMediaMessage,
     Browsers
 } = require('@whiskeysockets/baileys');
@@ -28,10 +29,10 @@ async function startWhatsApp(socketIoInstance = null) {
         io = socketIoInstance;
     }
 
-    if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-    }
+    // if (reconnectTimer) {
+    //     clearTimeout(reconnectTimer);
+    //     reconnectTimer = null;
+    // }
 
     try {
         if (!fs.existsSync(AUTH_DIR)) {
@@ -42,10 +43,23 @@ async function startWhatsApp(socketIoInstance = null) {
 
         let version;
         try {
-            const { version: latestVersion } = await fetchLatestBaileysVersion();
-            version = latestVersion;
+            const waWeb = await fetchLatestWaWebVersion();
+            if (waWeb?.version && waWeb.isLatest) {
+                version = waWeb.version;
+                console.log(`[WhatsApp] Using WA Web v${version.join('.')}`);
+            } else {
+                const { version: latestVersion } = await fetchLatestBaileysVersion();
+                version = latestVersion;
+                console.log(`[WhatsApp] Using Baileys fallback v${version.join('.')}`);
+            }
         } catch (verErr) {
-            console.warn('[WhatsApp] Could not fetch latest Baileys version, using default:', verErr.message);
+            console.warn('[WhatsApp] Could not fetch latest WA Web version, trying Baileys fallback:', verErr.message);
+            try {
+                const { version: latestVersion } = await fetchLatestBaileysVersion();
+                version = latestVersion;
+            } catch (fallbackErr) {
+                console.warn('[WhatsApp] Could not fetch fallback Baileys version, using default:', fallbackErr.message);
+            }
         }
 
         if (sock) {
@@ -105,20 +119,20 @@ async function startWhatsApp(socketIoInstance = null) {
                         console.error('[WhatsApp] Failed to delete auth_session folder:', fsErr.message);
                     }
                     // Generate new QR quickly after logout
-                    reconnectTimer = setTimeout(() => {
-                        startWhatsApp(io);
-                    }, 2000);
+                    // reconnectTimer = setTimeout(() => {
+                    startWhatsApp(io);
+                    // }, 2000);
                 } else if (isRestartRequired) {
                     // Code 515: Baileys stream restart required right after scan/connect - reconnect immediately
                     console.log('[WhatsApp] Stream restart required (Code 515). Reconnecting immediately...');
-                    reconnectTimer = setTimeout(() => {
-                        startWhatsApp(io);
-                    }, 1000);
+                    // reconnectTimer = setTimeout(() => {
+                    startWhatsApp(io);
+                    // }, 1000);
                 } else {
                     console.log('[WhatsApp] Temporary disconnect. Reconnecting in 5 seconds...');
-                    reconnectTimer = setTimeout(() => {
-                        startWhatsApp(io);
-                    }, 5000);
+                    // reconnectTimer = setTimeout(() => {
+                    startWhatsApp(io);
+                    // }, 5000);
                 }
             } else if (connection === 'open') {
                 isConnected = true;
