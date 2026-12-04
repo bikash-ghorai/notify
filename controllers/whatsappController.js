@@ -60,27 +60,26 @@ class WhatsappController {
 
     // Fetch all recent chat threads ordered by last message time
     static async getChats(req, res) {
-        const { zone_ids = [], limit = 10, page = 1 } = req.body;
+        const { zone_ids = [], limit = 10, page = 1, showIgnored = false } = req.body;
         const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
         try {
-            if (zone_ids.length > 0) {
-                const chats = await WaChat.findAll({
-                    where: { zone_ids: { [Op.overlap]: zone_ids } },
-                    order: [['last_message_at', 'DESC']],
-                    limit: parseInt(limit, 10),
-                    offset: parseInt(offset, 10),
-                });
-
-                return res.json({ status: true, message: 'Chats fetched successfully.', data: await addZoneNames(chats) });
-            } else {
-                const chats = await WaChat.findAll({
-                    limit: parseInt(limit, 10),
-                    offset: parseInt(offset, 10),
-                    order: [['last_message_at', 'DESC']],
-                });
-
-                return res.json({ status: true, message: 'Chats fetched successfully.', data: await addZoneNames(chats) });
+            const where = {};
+            const includeIgnored = showIgnored === true || showIgnored === 'true';
+            if (!includeIgnored) {
+                where.flag = { [Op.or]: [{ [Op.ne]: 'ignored' }, { [Op.is]: null }] };
             }
+            if (zone_ids.length > 0) {
+                where.zone_ids = { [Op.overlap]: zone_ids };
+            }
+
+            const chats = await WaChat.findAll({
+                where,
+                order: [['last_message_at', 'DESC']],
+                limit: parseInt(limit, 10),
+                offset: parseInt(offset, 10),
+            });
+
+            return res.json({ status: true, message: 'Chats fetched successfully.', data: await addZoneNames(chats) });
         } catch (error) {
             return res.json({ status: false, message: error.message, data: [] });
         }
@@ -137,7 +136,7 @@ class WhatsappController {
 
             // Check for new chat or not
             let chat = await WaChat.findOne({ where: { phone: phone } });
-            let to = chat ? chat.chat_jid : `91${phone}@s.whatsapp.net`;
+            let to = chat?.chat_jid || `91${phone}@s.whatsapp.net`;
             if (chat) {
                 // Update last message and timestamp
                 let lastMessage = text ? text : image ? 'imageMessage' : '';
@@ -157,6 +156,7 @@ class WhatsappController {
 
                 let lastMessage = text ? text : image ? 'imageMessage' : '';
                 chat = await WaChat.create({
+                    chat_jid: to,
                     phone: phone,
                     name: userName,
                     last_message: lastMessage,
@@ -219,25 +219,22 @@ class WhatsappController {
         const { zone_ids = [], limit = 10, page = 1 } = req.body;
         const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
         try {
+            const where = {
+                unread_count: { [Op.gt]: 0 },
+                flag: { [Op.or]: [{ [Op.ne]: 'ignored' }, { [Op.is]: null }] },
+            };
             if (zone_ids.length > 0) {
-                const chats = await WaChat.findAll({
-                    where: { zone_ids: { [Op.overlap]: zone_ids }, unread_count: { [Op.gt]: 0 } },
-                    order: [['last_message_at', 'DESC']],
-                    limit: parseInt(limit, 10),
-                    offset: parseInt(offset, 10),
-                });
-
-                return res.json({ status: true, message: 'Chats fetched successfully.', data: chats });
-            } else {
-                const chats = await WaChat.findAll({
-                    where: { unread_count: { [Op.gt]: 0 } },
-                    limit: parseInt(limit, 10),
-                    offset: parseInt(offset, 10),
-                    order: [['last_message_at', 'DESC']],
-                });
-
-                return res.json({ status: true, message: 'Chats fetched successfully.', data: chats });
+                where.zone_ids = { [Op.overlap]: zone_ids };
             }
+
+            const chats = await WaChat.findAll({
+                where,
+                order: [['last_message_at', 'DESC']],
+                limit: parseInt(limit, 10),
+                offset: parseInt(offset, 10),
+            });
+
+            return res.json({ status: true, message: 'Chats fetched successfully.', data: chats });
         } catch (error) {
             return res.json({ status: false, message: error.message, data: [] });
         }

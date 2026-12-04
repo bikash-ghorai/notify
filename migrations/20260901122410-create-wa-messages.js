@@ -16,6 +16,7 @@ module.exports = {
             message_id: {
                 type: Sequelize.STRING(100),
                 allowNull: false,
+                unique: true,
             },
             message_type: {
                 type: Sequelize.STRING(50),

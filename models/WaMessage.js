@@ -15,6 +15,7 @@ const WaMessage = sequelize.define('WaMessage', {
     message_id: {
         type: DataTypes.STRING(100),
         allowNull: false,
+        unique: true,
     },
     message_type: {
         type: DataTypes.STRING(50),

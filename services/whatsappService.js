@@ -29,10 +29,10 @@ async function startWhatsApp(socketIoInstance = null) {
         io = socketIoInstance;
     }
 
-    // if (reconnectTimer) {
-    //     clearTimeout(reconnectTimer);
-    //     reconnectTimer = null;
-    // }
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
 
     try {
         if (!fs.existsSync(AUTH_DIR)) {
@@ -119,20 +119,20 @@ async function startWhatsApp(socketIoInstance = null) {
                         console.error('[WhatsApp] Failed to delete auth_session folder:', fsErr.message);
                     }
                     // Generate new QR quickly after logout
-                    // reconnectTimer = setTimeout(() => {
-                    startWhatsApp(io);
-                    // }, 2000);
+                    reconnectTimer = setTimeout(() => {
+                        startWhatsApp(io);
+                    }, 2000);
                 } else if (isRestartRequired) {
                     // Code 515: Baileys stream restart required right after scan/connect - reconnect immediately
                     console.log('[WhatsApp] Stream restart required (Code 515). Reconnecting immediately...');
-                    // reconnectTimer = setTimeout(() => {
-                    startWhatsApp(io);
-                    // }, 1000);
+                    reconnectTimer = setTimeout(() => {
+                        startWhatsApp(io);
+                    }, 1000);
                 } else {
                     console.log('[WhatsApp] Temporary disconnect. Reconnecting in 5 seconds...');
-                    // reconnectTimer = setTimeout(() => {
-                    startWhatsApp(io);
-                    // }, 5000);
+                    reconnectTimer = setTimeout(() => {
+                        startWhatsApp(io);
+                    }, 5000);
                 }
             } else if (connection === 'open') {
                 isConnected = true;
@@ -143,20 +143,38 @@ async function startWhatsApp(socketIoInstance = null) {
         });
 
         sock.ev.on('creds.update', saveCreds);
+
+        // History Sync Listener (persists offline/initial history batches into MySQL)
+        sock.ev.on('messaging-history.set', async ({ messages = [] }) => {
+            try {
+                const insertedCount = await saveHistoryMessages(messages);
+                if (insertedCount > 0 && io) {
+                    io.emit('whatsapp', { status: 'New Message' });
+                }
+            } catch (err) {
+                console.error('[WhatsApp] Error saving history sync messages:', err.message);
+            }
+        });
     } catch (err) {
         console.error('[WhatsApp] Failed to start WhatsApp socket:', err);
     }
 
-    // Inbound Messages Listener
+    // Inbound & Catch-up Messages Listener
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
+        if (type !== 'notify' && type !== 'append') return;
 
         for (const msg of messages) {
             if (msg.key.remoteJid === 'status@broadcast') continue;
 
             try {
                 const messageData = msg.message;
-                if (!messageData) continue;
+                if (!messageData || !msg.key?.id) continue;
+
+                const existingMsg = await WaMessage.findOne({
+                    where: { message_id: msg.key.id },
+                    attributes: ['id'],
+                });
+                if (existingMsg) continue;
 
                 const isFromMe = Boolean(msg.key.fromMe);
                 // if (isFromMe) continue; // Skip processing messages sent by the bot itself
@@ -167,6 +185,9 @@ async function startWhatsApp(socketIoInstance = null) {
                 const remoteJidAlt = msg.key.remoteJidAlt ? msg.key.remoteJidAlt : chatJid;
                 const phone = remoteJidAlt.split('@')[0];
                 if (!phone.startsWith('91')) continue; // Skip if phone number is not available
+
+                const tsSeconds = Number(msg.messageTimestamp);
+                const msgDate = tsSeconds ? new Date(tsSeconds * 1000) : new Date();
 
                 let mediaBase64 = null;
                 let mimeType = null;
@@ -194,22 +215,27 @@ async function startWhatsApp(socketIoInstance = null) {
                 let chat = await WaChat.findOne({ where: { phone: clearNumber } });
                 let msgType = isMedia ? messageType : 'textMessage';
                 if (chat) {
+                    const updates = {};
                     if (!chat.chat_jid) {
-                        await WaChat.update({
-                            chat_jid: chatJid,
-                            name: msg.pushName || ''
-                        }, { where: { phone: clearNumber } });
+                        updates.chat_jid = chatJid;
                     }
-
-                    await WaChat.update({
-                        last_message: text || msgType || '',
-                        last_message_at: new Date(),
-                        unread_count: chat.unread_count + 1
-                    }, { where: { phone: clearNumber } });
+                    if (!isFromMe && msg.pushName && (!chat.name || chat.name === clearNumber)) {
+                        updates.name = msg.pushName;
+                    }
+                    if (msgDate >= new Date(chat.last_message_at)) {
+                        updates.last_message = text || msgType || '';
+                        updates.last_message_at = msgDate;
+                    }
+                    if (!isFromMe && type === 'notify') {
+                        updates.unread_count = chat.unread_count + 1;
+                    }
+                    if (Object.keys(updates).length > 0) {
+                        await WaChat.update(updates, { where: { phone: clearNumber } });
+                    }
                 } else {
                     // Create a new chat room
                     const user = await getUserInfo(clearNumber);
-                    let userName = msg.pushName || '';
+                    let userName = !isFromMe && msg.pushName ? msg.pushName : clearNumber;
                     let zonIds = [];
                     if (user) {
                         userName = user.first_name ? `${user.first_name} ${user.last_name || ''}`.trim() : userName;
@@ -220,8 +246,8 @@ async function startWhatsApp(socketIoInstance = null) {
                         name: userName,
                         phone: clearNumber,
                         last_message: text || msgType || '',
-                        last_message_at: new Date(),
-                        unread_count: 1,
+                        last_message_at: msgDate,
+                        unread_count: !isFromMe && type === 'notify' ? 1 : 0,
                         zone_ids: zonIds,
                     });
                 }
@@ -234,11 +260,13 @@ async function startWhatsApp(socketIoInstance = null) {
                     message: text,
                     media_data: mediaBase64,
                     mime_type: mimeType,
-                    is_from_me: isFromMe ? true : false,
-                    status: 'Send'
+                    is_from_me: isFromMe,
+                    status: 'Send',
+                    createdAt: msgDate,
+                    updatedAt: msgDate,
                 });
 
-                io.emit('whatsapp', { status: 'New Message' });
+                if (io) io.emit('whatsapp', { status: 'New Message' });
             } catch (error) {
                 console.error('[WhatsApp Incoming Error]:', error.message);
             }
@@ -411,6 +439,121 @@ async function getUserInfo(phone) {
     } else {
         return null;
     }
+}
+
+async function saveHistoryMessages(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return 0;
+
+    const validItems = [];
+    const candidateIds = [];
+
+    for (const msg of messages) {
+        if (!msg?.key?.remoteJid || !msg?.key?.id || !msg?.message) continue;
+        if (msg.key.remoteJid === 'status@broadcast') continue;
+
+        const chatJid = msg.key.remoteJid;
+        const remoteJidAlt = msg.key.remoteJidAlt ? msg.key.remoteJidAlt : chatJid;
+        const phone = remoteJidAlt.split('@')[0];
+        if (!phone.startsWith('91')) continue;
+
+        const messageType = Object.keys(msg.message)[0];
+        const isMedia = ['imageMessage', 'audioMessage', 'videoMessage', 'documentMessage'].includes(messageType);
+        const content = msg.message[messageType];
+        const text = msg.message.conversation
+            || msg.message.extendedTextMessage?.text
+            || content?.caption
+            || '';
+
+        if (!isMedia && !text) continue;
+
+        const tsSeconds = Number(msg.messageTimestamp);
+        const msgDate = tsSeconds ? new Date(tsSeconds * 1000) : new Date();
+
+        validItems.push({
+            chatJid,
+            clearNumber: phone.replace('91', ''),
+            messageId: msg.key.id,
+            messageType: isMedia ? messageType : 'textMessage',
+            text,
+            mimeType: isMedia ? (content?.mimetype || 'application/octet-stream') : null,
+            isFromMe: Boolean(msg.key.fromMe),
+            pushName: msg.pushName || '',
+            msgDate,
+        });
+        candidateIds.push(msg.key.id);
+    }
+
+    if (validItems.length === 0) return 0;
+
+    const existingRows = await WaMessage.findAll({
+        where: { message_id: candidateIds },
+        attributes: ['message_id'],
+    });
+    const existingIds = new Set(existingRows.map((row) => row.message_id));
+
+    const chatCache = new Map();
+    const rowsToInsert = [];
+
+    for (const item of validItems) {
+        if (existingIds.has(item.messageId)) continue;
+        existingIds.add(item.messageId);
+
+        let chat = chatCache.get(item.clearNumber);
+        if (!chat) {
+            chat = await WaChat.findOne({ where: { phone: item.clearNumber } });
+            if (!chat) {
+                const user = await getUserInfo(item.clearNumber);
+                let userName = !item.isFromMe && item.pushName ? item.pushName : item.clearNumber;
+                const zonIds = [];
+                if (user) {
+                    userName = user.first_name ? `${user.first_name} ${user.last_name || ''}`.trim() : userName;
+                    zonIds.push(user.zone_id);
+                }
+                chat = await WaChat.create({
+                    chat_jid: item.chatJid,
+                    name: userName,
+                    phone: item.clearNumber,
+                    last_message: item.text || item.messageType || '',
+                    last_message_at: item.msgDate,
+                    unread_count: 0,
+                    zone_ids: zonIds,
+                });
+            } else {
+                const updates = {};
+                if (!chat.chat_jid) updates.chat_jid = item.chatJid;
+                if (!item.isFromMe && item.pushName && (!chat.name || chat.name === item.clearNumber)) {
+                    updates.name = item.pushName;
+                }
+                if (item.msgDate > new Date(chat.last_message_at)) {
+                    updates.last_message = item.text || item.messageType || '';
+                    updates.last_message_at = item.msgDate;
+                }
+                if (Object.keys(updates).length > 0) {
+                    await chat.update(updates);
+                }
+            }
+            chatCache.set(item.clearNumber, chat);
+        }
+
+        rowsToInsert.push({
+            chat_id: chat.id,
+            message_id: item.messageId,
+            message_type: item.messageType,
+            message: item.text,
+            media_data: null,
+            mime_type: item.mimeType,
+            is_from_me: item.isFromMe,
+            status: 'Read',
+            createdAt: item.msgDate,
+            updatedAt: item.msgDate,
+        });
+    }
+
+    if (rowsToInsert.length > 0) {
+        await WaMessage.bulkCreate(rowsToInsert);
+    }
+
+    return rowsToInsert.length;
 }
 
 module.exports = {
